@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""
+lazyhermes: lazyssh-style launcher for the right Hermes gateway/profile home.
+
+Hermes CLI config is per HERMES_HOME/profile, not per Unix user. If you
+`su - hermesvega` and run plain `hermes`, Hermes reads /home/hermesvega/.hermes.
+This launcher points the CLI at the configured gateway/profile home instead.
+"""
+from __future__ import annotations
+
+import argparse
+import curses
+import os
+import pwd
+import shlex
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, List, Optional, Sequence
+
+PATH_DEFAULT = ":".join([
+    "/root/bin",
+    "/run/wrappers/bin",
+    "/run/current-system/sw/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+])
+
+KNOWN = [
+    ("terminal-gravity", "terminalgravity", "/srv/gateways/terminal-gravity", "/srv/gateways/terminal-gravity/home"),
+    ("vega", "hermesvega", "/srv/hermes/vega", "/home/hermesvega"),
+    ("vella-pro", "hermesvella", "/srv/gateways/vella-pro", "/srv/gateways/vella-pro/home"),
+    ("vertical", "vertical", "/srv/gateways/vertical", "/srv/gateways/vertical/home"),
+]
+CONFIG_MARKERS = ("config.yaml", ".env", "auth.json", "profiles")
+
+
+@dataclass(frozen=True)
+class Target:
+    name: str
+    user: str
+    hermes_home: str
+    home: str
+    gateway: str = "unknown"
+    exists: bool = False
+    configured: bool = False
+
+    @property
+    def quality(self) -> int:
+        # Higher is better for sorting and ambiguous matches.
+        return (20 if self.configured else 0) + (10 if self.exists else 0) + (5 if self.gateway == "running" else 0)
+
+    @property
+    def label(self) -> str:
+        cfg = "cfg" if self.configured else "no-cfg"
+        ex = "ok" if self.exists else "missing"
+        return f"{self.name:<18} user={self.user:<16} gateway={self.gateway:<8} {cfg:<6} {ex:<7} {self.hermes_home}"
+
+
+def safe_exists(p: Path, permission_value: bool = True) -> bool:
+    try:
+        return p.exists()
+    except PermissionError:
+        return permission_value
+
+
+def safe_iterdir(p: Path) -> List[Path]:
+    try:
+        return sorted([x for x in p.iterdir() if x.is_dir()]) if p.exists() else []
+    except PermissionError:
+        return []
+
+
+def configured_score(h: Path) -> int:
+    return sum(1 for child in CONFIG_MARKERS if safe_exists(h / child, permission_value=False))
+
+
+def is_configured(h: Path) -> bool:
+    return configured_score(h) > 0
+
+
+def owner_user(path: Path, fallback: str = "root") -> str:
+    try:
+        return pwd.getpwuid(path.stat().st_uid).pw_name
+    except Exception:
+        return fallback
+
+
+def user_home(user: str, fallback: str = "/root") -> str:
+    try:
+        return pwd.getpwnam(user).pw_dir
+    except Exception:
+        return fallback
+
+
+def ps_lines() -> List[str]:
+    try:
+        out = subprocess.check_output(["ps", "-eo", "user:32=,cmd="], text=True, timeout=2, stderr=subprocess.DEVNULL)
+        return out.splitlines()
+    except Exception:
+        return []
+
+
+def gateway_status(user: str, hermes_home: str, lines: Sequence[str]) -> str:
+    hh = hermes_home.rstrip("/")
+    for line in lines:
+        if not (line.startswith(user + " ") or line.startswith(user[:8])):
+            continue
+        if ("gateway.run" in line or "gateway run" in line) and (hh in line or f"/srv/hermes/{user}" in line):
+            return "running"
+    # Some gateway command lines don't include HERMES_HOME. Fall back to user-level status only
+    # when there is exactly one configured target for that Unix user.
+    user_gateway_seen = any((line.startswith(user + " ") or line.startswith(user[:8])) and ("gateway.run" in line or "gateway run" in line) for line in lines)
+    return "running?" if user_gateway_seen else "stopped"
+
+
+def add_target(targets: List[Target], seen: set[str], name: str, user: str, hermes_home: str, home: str, lines: Sequence[str], force_configured: bool = False) -> None:
+    p = Path(hermes_home)
+    key = str(p.resolve()) if safe_exists(p) else str(p)
+    if key in seen:
+        return
+    seen.add(key)
+    targets.append(Target(
+        name=name,
+        user=user,
+        hermes_home=hermes_home,
+        home=home,
+        gateway=gateway_status(user, hermes_home, lines),
+        exists=safe_exists(p),
+        configured=force_configured or is_configured(p),
+    ))
+
+
+def discover(include_unconfigured: bool = False) -> List[Target]:
+    lines = ps_lines()
+    targets: List[Target] = []
+    seen: set[str] = set()
+    for name, user, hh, home in KNOWN:
+        add_target(targets, seen, name, user, hh, home, lines, force_configured=True)
+
+    for root in (Path("/srv/gateways"), Path("/srv/hermes")):
+        for p in safe_iterdir(root):
+            # Skip nested source/workspace dirs that are not Hermes homes.
+            if p.name in {"terminalgravity", "shared", "vega", "vella-pro", "vertical"} or configured_score(p) > 0:
+                user = owner_user(p)
+                home = str(p / "home") if safe_exists(p / "home") else user_home(user)
+                # Only auto-add discovered homes that expose config markers to this user.
+                # Inaccessible arbitrary dirs under /srv/hermes are not necessarily Hermes homes.
+                if configured_score(p) > 0:
+                    add_target(targets, seen, p.name, user, str(p), home, lines)
+
+    if not include_unconfigured:
+        targets = [t for t in targets if t.configured]
+    return sorted(targets, key=lambda t: (-t.quality, t.name, t.hermes_home))
+
+
+def filt(targets: Iterable[Target], query: str) -> List[Target]:
+    terms = query.lower().split()
+    if not terms:
+        return list(targets)
+    out = []
+    for t in targets:
+        hay = f"{t.name} {t.user} {t.hermes_home} {t.home} {t.gateway}".lower()
+        if all(term in hay for term in terms):
+            out.append(t)
+    return sorted(out, key=lambda t: (-t.quality, t.name))
+
+
+def shell_cmd_for(t: Target, extra: List[str]) -> str:
+    hermes_args = " ".join(["hermes"] + [shlex.quote(a) for a in extra])
+    return " ".join([
+        "cd", shlex.quote(t.home), "&&",
+        "env",
+        "HERMES_HOME=" + shlex.quote(t.hermes_home),
+        "HOME=" + shlex.quote(t.home),
+        "USER=" + shlex.quote(t.user),
+        "LOGNAME=" + shlex.quote(t.user),
+        "PATH=" + shlex.quote(PATH_DEFAULT),
+        hermes_args,
+    ])
+
+
+def exec_target(t: Target, extra: List[str], dry_run: bool = False) -> int:
+    cmd = shell_cmd_for(t, extra)
+    if dry_run:
+        if os.geteuid() == 0:
+            print("su", "-", t.user, "-c", shlex.quote(cmd))
+        else:
+            print(cmd)
+        return 0
+    if not safe_exists(Path(t.hermes_home)):
+        print(f"lazyhermes: Hermes home missing: {t.hermes_home}", file=sys.stderr)
+        return 2
+    if os.geteuid() == 0:
+        os.execvp("su", ["su", "-", t.user, "-c", cmd])
+    current = pwd.getpwuid(os.geteuid()).pw_name
+    if current == t.user:
+        os.environ.update({"HERMES_HOME": t.hermes_home, "HOME": t.home, "USER": t.user, "LOGNAME": t.user, "PATH": PATH_DEFAULT})
+        os.chdir(t.home)
+        os.execvp("hermes", ["hermes", *extra])
+    sudo = "/run/wrappers/bin/sudo"
+    if Path(sudo).exists():
+        os.execvp(sudo, [sudo, "su", "-", t.user, "-c", cmd])
+    print("lazyhermes: run as root, the target user, or install sudo access.", file=sys.stderr)
+    return 1
+
+
+def install_root_text() -> str:
+    src = shlex.quote(str(Path(__file__).resolve()))
+    return "\n".join([
+        "# Run as root:",
+        f"mkdir -p /root/bin && install -m 0755 {src} /root/bin/lazyhermes",
+        "grep -q '/root/bin' /root/.bashrc || echo 'export PATH=/root/bin:$PATH' >> /root/.bashrc",
+        "export PATH=/root/bin:$PATH",
+        "lazyhermes --list",
+    ])
+
+
+def draw(stdscr, targets: List[Target], shown: List[Target], idx: int, query: str, include_unconfigured: bool) -> None:
+    stdscr.erase()
+    h, w = stdscr.getmaxyx()
+    mode = "all" if include_unconfigured else "configured"
+    stdscr.addnstr(0, 0, " lazyhermes — pick Hermes gateway/profile home, Enter launches CLI "[:w].ljust(w), w, curses.A_REVERSE)
+    stdscr.addnstr(1, 0, f"filter: {query}"[:w], w)
+    stdscr.addnstr(2, 0, f"{len(shown)}/{len(targets)} {mode} targets | a toggles all | q/Esc quit | j/k arrows move"[:w], w, curses.A_DIM)
+    top = max(0, idx - max(0, h - 7))
+    for row, t in enumerate(shown[top:top + max(1, h - 5)], start=4):
+        abs_i = top + row - 4
+        attr = curses.A_REVERSE if abs_i == idx else curses.A_NORMAL
+        stdscr.addnstr(row, 0, t.label[:w], w, attr)
+    if not shown:
+        stdscr.addnstr(4, 0, "no matching Hermes targets"[:w], w, curses.A_BOLD)
+    stdscr.refresh()
+
+
+def tui() -> Optional[Target]:
+    include_unconfigured = False
+    targets = discover(include_unconfigured)
+    def run(stdscr):
+        nonlocal include_unconfigured, targets
+        curses.curs_set(0)
+        stdscr.keypad(True)
+        q = ""
+        idx = 0
+        while True:
+            shown = filt(targets, q)
+            if idx >= len(shown): idx = max(0, len(shown) - 1)
+            draw(stdscr, targets, shown, idx, q, include_unconfigured)
+            ch = stdscr.get_wch()
+            if ch in ("q", "Q", "\x1b"):
+                return None
+            if ch in ("\n", "\r", curses.KEY_ENTER):
+                return shown[idx] if shown else None
+            if ch == "a":
+                include_unconfigured = not include_unconfigured
+                targets = discover(include_unconfigured)
+                idx = 0
+                continue
+            if ch in (curses.KEY_DOWN, "j"):
+                idx = min(idx + 1, max(0, len(shown) - 1)); continue
+            if ch in (curses.KEY_UP, "k"):
+                idx = max(0, idx - 1); continue
+            if ch in (curses.KEY_NPAGE,):
+                idx = min(idx + 10, max(0, len(shown) - 1)); continue
+            if ch in (curses.KEY_PPAGE,):
+                idx = max(0, idx - 10); continue
+            if ch in (curses.KEY_BACKSPACE, "\b", "\x7f"):
+                q = q[:-1]; idx = 0; continue
+            if ch == "\x15":
+                q = ""; idx = 0; continue
+            if isinstance(ch, str) and ch.isprintable():
+                q += ch; idx = 0
+    return curses.wrapper(run)
+
+
+def parse(argv: List[str]) -> argparse.Namespace:
+    epilog = "Examples: lazyhermes | lazyhermes terminal-gravity | lazyhermes vega -- doctor"
+    p = argparse.ArgumentParser(description="launch Hermes with the right gateway/profile HERMES_HOME", epilog=epilog)
+    p.add_argument("--list", action="store_true", help="list configured targets")
+    p.add_argument("--all", action="store_true", help="include unconfigured discovered paths")
+    p.add_argument("--dry-run", action="store_true", help="print launch command instead of exec")
+    p.add_argument("--install-root", action="store_true", help="print root install/PATH commands")
+    known, passthrough = p.parse_known_args(argv)
+    target = None
+    hermes_args: List[str] = []
+    if passthrough:
+        if passthrough[0] == "--":
+            hermes_args = passthrough[1:]
+        else:
+            target = passthrough[0]
+            hermes_args = passthrough[2:] if len(passthrough) > 1 and passthrough[1] == "--" else passthrough[1:]
+    known.target = target
+    known.hermes_args = hermes_args
+    return known
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ns = parse(sys.argv[1:] if argv is None else argv)
+    if ns.install_root:
+        print(install_root_text())
+        return 0
+    targets = discover(ns.all)
+    if ns.list:
+        for t in targets:
+            print(t.label)
+        if not targets:
+            print("lazyhermes: no configured Hermes targets found; retry with --all", file=sys.stderr)
+            return 1
+        return 0
+    target = None
+    if ns.target:
+        matches = filt(targets, ns.target)
+        target = matches[0] if matches else None
+        if target is None:
+            print(f"lazyhermes: no target matches {ns.target!r}; try: lazyhermes --list --all", file=sys.stderr)
+            return 2
+    else:
+        if not sys.stdin.isatty():
+            for t in targets:
+                print(t.label)
+            print("lazyhermes: no TTY for picker; pass a target name, e.g. lazyhermes terminal-gravity", file=sys.stderr)
+            return 1
+        target = tui()
+    if target is None:
+        return 0
+    return exec_target(target, ns.hermes_args, ns.dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
