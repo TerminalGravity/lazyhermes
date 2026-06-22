@@ -1,0 +1,23 @@
+# lazyhermes fleet inventory. SSH connection details (HostName/User/
+# IdentityFile) live in ~/.ssh/config; this file only references aliases
+# plus the Hermes-specific metadata SSH config can't express.
+#
+# Copy to ~/.config/lazyhermes/fleet.toml (or point $LAZYHERMES_FLEET / --config at it):
+#   lazyhermes update --print-config > ~/.config/lazyhermes/fleet.toml
+
+[[host]]
+name        = "sable"
+ssh_alias   = "sable"          # User jack (NOPASSWD wheel) per ~/.ssh/config
+strategy    = "system"         # /srv system venvs + systemd gateways
+sudo        = true
+scan_roots  = ["/srv/hermes", "/srv/gateways"]
+notes       = "shared venv is root:users; per-gateway venvs under /srv/hermes/<n>/hermes-agent/.venv"
+
+[[host]]
+name             = "luna"
+ssh_alias        = "luna"      # User admin (NOPASSWD) per ~/.ssh/config
+strategy         = "user"
+sudo             = false
+user_scope_paths = ["~/.hermes/hermes-agent"]
+cron_patch_check = true        # warn: hermes update drops the gemini-2.5-flash cron patch
+notes            = "v0.17.0 editable user install; cron model patch in hermes_cli/{models,config}.py"

@@ -15,7 +15,7 @@ import pwd
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence
 
@@ -275,6 +275,693 @@ def tui() -> Optional[Target]:
     return curses.wrapper(run)
 
 
+# ============================================================================
+# FLEET UPDATE
+#
+# `lazyhermes update` updates Hermes across multiple hosts over SSH, agentlessly:
+# it reads a fleet inventory (TOML), SSHes to each host, discovers every Hermes
+# install, and upgrades each one AS ITS CORRECT OWNER (sudo on system hosts,
+# `hermes update` on user-scope hosts). Preview-first: a bare `update` only
+# prints a plan; --apply executes. Remotes need no lazyhermes install.
+# ============================================================================
+
+FLEET_CONFIG_ENV = "LAZYHERMES_FLEET"
+FLEET_CONFIG_PATHS = (
+    Path.home() / ".config" / "lazyhermes" / "fleet.toml",
+    Path("/etc/lazyhermes/fleet.toml"),
+)
+CRON_PATCH_MARKER = "gemini-2.5-flash"
+
+
+class FleetConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class FleetHost:
+    name: str
+    ssh_alias: str
+    strategy: str  # "system" | "user"
+    sudo: bool = False
+    scan_roots: tuple = ("/srv/hermes", "/srv/gateways")
+    user_scope_paths: tuple = ()
+    cron_patch_check: bool = False
+    notes: str = ""
+
+
+@dataclass(frozen=True)
+class FleetConfig:
+    hosts: tuple
+
+    def host(self, name: str) -> "Optional[FleetHost]":
+        for h in self.hosts:
+            if h.name == name:
+                return h
+        return None
+
+
+@dataclass
+class RemoteInstall:
+    host: str
+    name: str
+    venv: str
+    owner: Optional[str] = None
+    service: Optional[str] = None
+    service_active: Optional[bool] = None
+    current_version: Optional[str] = None
+    up_to_date: Optional[bool] = None
+    is_user_scope: bool = False
+    cron_patch: Optional[str] = None  # "present" | "absent" | None
+    raw: str = ""
+
+
+@dataclass(frozen=True)
+class UpdateFlags:
+    apply: bool = False
+    yes: bool = False
+    restart: bool = False
+    backup: bool = False
+    skip_current: bool = False
+    timeout: int = 20
+    verbose: bool = False
+
+
+@dataclass
+class PlanEntry:
+    install: RemoteInstall
+    will_upgrade: bool = False
+    will_restart: bool = False
+    will_backup: bool = False
+    skip_reason: Optional[str] = None
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class HostPlan:
+    host: FleetHost
+    reachable: bool = True
+    error: Optional[str] = None
+    entries: List[PlanEntry] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+
+@dataclass
+class UpdatePlan:
+    host_plans: List[HostPlan]
+    flags: UpdateFlags
+
+
+def onoff(b: bool) -> str:
+    return "on" if b else "off"
+
+
+def _opt_bool(v: Optional[str], true_vals) -> Optional[bool]:
+    if v is None or v == "":
+        return None
+    return v in true_vals
+
+
+# ---- fleet config ----------------------------------------------------------
+
+def default_fleet_config_text() -> str:
+    return (
+        "# lazyhermes fleet inventory. SSH connection details (HostName/User/\n"
+        "# IdentityFile) live in ~/.ssh/config; this file only references aliases\n"
+        "# plus the Hermes-specific metadata SSH config can't express.\n"
+        "\n"
+        "[[host]]\n"
+        'name        = "sable"\n'
+        'ssh_alias   = "sable"          # User jack (NOPASSWD wheel) per ~/.ssh/config\n'
+        'strategy    = "system"         # /srv system venvs + systemd gateways\n'
+        "sudo        = true\n"
+        'scan_roots  = ["/srv/hermes", "/srv/gateways"]\n'
+        'notes       = "shared venv is root:users; per-gateway venvs under /srv/hermes/<n>/hermes-agent/.venv"\n'
+        "\n"
+        "[[host]]\n"
+        'name             = "luna"\n'
+        'ssh_alias        = "luna"      # User admin (NOPASSWD) per ~/.ssh/config\n'
+        'strategy         = "user"\n'
+        "sudo             = false\n"
+        'user_scope_paths = ["~/.hermes/hermes-agent"]\n'
+        "cron_patch_check = true        # warn: hermes update drops the gemini-2.5-flash cron patch\n"
+        'notes            = "v0.17.0 editable user install; cron model patch in hermes_cli/{models,config}.py"\n'
+    )
+
+
+def fleet_config_path(override: Optional[str] = None) -> Optional[Path]:
+    if override:
+        p = Path(override).expanduser()
+        if not p.is_file():
+            raise FleetConfigError("fleet config not found: %s" % p)
+        return p
+    env = os.environ.get(FLEET_CONFIG_ENV)
+    if env:
+        p = Path(env).expanduser()
+        if not p.is_file():
+            raise FleetConfigError("%s points to a missing file: %s" % (FLEET_CONFIG_ENV, p))
+        return p
+    for p in FLEET_CONFIG_PATHS:
+        if p.is_file():
+            return p
+    return None
+
+
+def load_fleet_config(override: Optional[str] = None) -> FleetConfig:
+    path = fleet_config_path(override)
+    if path is None:
+        searched = ", ".join(str(p) for p in FLEET_CONFIG_PATHS)
+        raise FleetConfigError(
+            "no fleet config found (looked in: %s).\n"
+            "Create one with:  lazyhermes update --print-config > ~/.config/lazyhermes/fleet.toml" % searched
+        )
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        raise FleetConfigError(
+            "fleet config needs Python 3.11+ (tomllib). Inspect the sample with: lazyhermes update --print-config"
+        )
+    try:
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    except Exception as exc:  # noqa: BLE001 - surface any parse error with the path
+        raise FleetConfigError("failed to parse %s: %s" % (path, exc))
+    raw_hosts = data.get("host") or []
+    if not raw_hosts:
+        raise FleetConfigError("%s: no [[host]] entries" % path)
+    hosts = []
+    seen = set()
+    for i, h in enumerate(raw_hosts):
+        name = h.get("name")
+        if not name:
+            raise FleetConfigError("%s: host #%d missing 'name'" % (path, i + 1))
+        if name in seen:
+            raise FleetConfigError("%s: duplicate host name %r" % (path, name))
+        seen.add(name)
+        strategy = h.get("strategy", "system")
+        if strategy not in ("system", "user"):
+            raise FleetConfigError("%s: host %r invalid strategy %r (system|user)" % (path, name, strategy))
+        default_scope = ("~/.hermes/hermes-agent",) if strategy == "user" else ()
+        hosts.append(FleetHost(
+            name=name,
+            ssh_alias=h.get("ssh_alias", name),
+            strategy=strategy,
+            sudo=bool(h.get("sudo", strategy == "system")),
+            scan_roots=tuple(h.get("scan_roots", ("/srv/hermes", "/srv/gateways"))),
+            user_scope_paths=tuple(h.get("user_scope_paths", default_scope)),
+            cron_patch_check=bool(h.get("cron_patch_check", False)),
+            notes=h.get("notes", ""),
+        ))
+    return FleetConfig(hosts=tuple(hosts))
+
+
+# ---- ssh layer -------------------------------------------------------------
+
+def ssh_base(alias: str, timeout: int) -> List[str]:
+    return [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=%d" % timeout,
+        "-o", "StrictHostKeyChecking=accept-new",
+        alias,
+    ]
+
+
+def run_ssh(alias: str, remote_cmd: str, timeout: int):
+    """Return (rc, stdout, stderr). rc==255 on connect/timeout failure.
+
+    The command is run through an explicit ``sh -c`` so it is independent of the
+    remote user's login shell (some hosts default to fish/zsh, which can't parse
+    POSIX ``for``/``do`` probe scripts).
+    """
+    deadline = max(timeout * 3, timeout + 30)
+    wrapped = "sh -c " + shlex.quote(remote_cmd)
+    try:
+        proc = subprocess.run(
+            ssh_base(alias, timeout) + [wrapped],
+            capture_output=True, text=True, timeout=deadline,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 255, "", "timed out after %ds" % deadline
+    except OSError as exc:
+        return 255, "", str(exc)
+
+
+# ---- discovery probes (read-only POSIX sh sent over ssh) --------------------
+
+SYSTEM_PROBE = r'''set -u
+emit() { printf '%s\n' "$1"; }
+ver() {
+  HB="$1/bin/hermes"
+  if [ -x "$HB" ]; then
+    OUT=$("$HB" --version 2>/dev/null || true)
+    emit "VERSION=$(printf '%s' "$OUT" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
+    if printf '%s' "$OUT" | grep -qi 'up to date'; then emit "UPTODATE=1"; else emit "UPTODATE=0"; fi
+  else
+    emit "VERSION="
+    emit "UPTODATE="
+  fi
+}
+svc_for() {
+  for U in $(systemctl list-units --no-legend --no-pager 'hermes-*-gateway.service' 2>/dev/null | awk '{print $1}'); do
+    ES=$(systemctl show -p ExecStart --value "$U" 2>/dev/null)
+    case "$ES" in
+      *"$1"*) emit "SERVICE=$U"; emit "SERVICE_ACTIVE=$(systemctl is-active "$U" 2>/dev/null)"; return ;;
+    esac
+  done
+}
+report() {
+  [ -d "$1" ] || return
+  emit "BLOCK"
+  emit "NAME=$2"
+  emit "VENV=$1"
+  emit "OWNER=$(stat -c %U "$1" 2>/dev/null)"
+  emit "USERSCOPE=$3"
+  svc_for "$1"
+  ver "$1"
+  emit "---"
+}
+ps -eo args= 2>/dev/null | grep -E 'gateway\.run|gateway run' | grep -oE '/[^ ]*/\.venv' | sort -u | while read V; do
+  report "$V" "$(basename "$(dirname "$(dirname "$V")")")" 0
+done
+for ROOT in {SCAN_ROOTS}; do
+  for D in "$ROOT"/*/hermes-agent/.venv; do
+    report "$D" "$(basename "$(dirname "$(dirname "$D")")")" 0
+  done
+done
+'''
+
+USER_PROBE = r'''set -u
+emit() { printf '%s\n' "$1"; }
+PROJ="$HOME/.hermes/hermes-agent"
+emit "BLOCK"
+emit "NAME=user"
+emit "VENV=$PROJ"
+emit "OWNER=$(stat -c %U "$PROJ" 2>/dev/null)"
+emit "USERSCOPE=1"
+HB="$(command -v hermes 2>/dev/null || echo "$HOME/.local/bin/hermes")"
+OUT=$("$HB" --version 2>/dev/null || true)
+emit "VERSION=$(printf '%s' "$OUT" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
+if printf '%s' "$OUT" | grep -qi 'up to date'; then emit "UPTODATE=1"; else emit "UPTODATE=0"; fi
+{CRON_CHECK}emit "---"
+'''
+
+USER_CRON_CHECK = (
+    "if grep -rIlE 'gemini-2\\.5-flash' \"$PROJ/hermes_cli\" 2>/dev/null | grep -q .; "
+    "then emit \"CRONPATCH=present\"; else emit \"CRONPATCH=absent\"; fi\n"
+)
+
+
+def parse_probe_blocks(stdout: str) -> "List[dict]":
+    blocks = []
+    cur = None
+    for line in stdout.splitlines():
+        if line == "BLOCK":
+            if cur is not None:
+                blocks.append(cur)
+            cur = {}
+            continue
+        if line == "---":
+            if cur is not None:
+                blocks.append(cur)
+                cur = None
+            continue
+        if cur is None:
+            continue
+        if "=" in line:
+            k, _, v = line.partition("=")
+            cur[k] = v
+    if cur is not None:
+        blocks.append(cur)
+    return blocks
+
+
+def _dedupe_installs(installs: "List[RemoteInstall]") -> "List[RemoteInstall]":
+    by_venv = {}
+    for inst in installs:
+        existing = by_venv.get(inst.venv)
+        if existing is None:
+            by_venv[inst.venv] = inst
+        elif inst.service and not existing.service:
+            if not inst.owner:
+                inst.owner = existing.owner
+            by_venv[inst.venv] = inst
+    return list(by_venv.values())
+
+
+# ---- per-host update strategies (pure command-builders, no I/O) ------------
+
+class UpdateStrategy:
+    name = "base"
+
+    def probe_cmd(self, host: FleetHost) -> str:
+        raise NotImplementedError
+
+    def parse_probe(self, host: FleetHost, stdout: str) -> "List[RemoteInstall]":
+        installs = []
+        for b in parse_probe_blocks(stdout):
+            venv = b.get("VENV", "")
+            if not venv:
+                continue
+            installs.append(RemoteInstall(
+                host=host.name,
+                name=b.get("NAME") or Path(venv).name,
+                venv=venv,
+                owner=b.get("OWNER") or None,
+                service=b.get("SERVICE") or None,
+                service_active=_opt_bool(b.get("SERVICE_ACTIVE"), ("active",)),
+                current_version=b.get("VERSION") or None,
+                up_to_date=_opt_bool(b.get("UPTODATE"), ("1",)),
+                is_user_scope=b.get("USERSCOPE") == "1",
+                cron_patch=b.get("CRONPATCH") or None,
+                raw=str(b),
+            ))
+        return _dedupe_installs(installs)
+
+    def upgrade_cmd(self, host: FleetHost, inst: RemoteInstall) -> str:
+        raise NotImplementedError
+
+    def restart_cmd(self, host: FleetHost, inst: RemoteInstall) -> Optional[str]:
+        return None
+
+    def backup_cmd(self, host: FleetHost, inst: RemoteInstall) -> Optional[str]:
+        return None
+
+    def extra_warnings(self, host: FleetHost, inst: RemoteInstall) -> List[str]:
+        return []
+
+
+class SystemStrategy(UpdateStrategy):
+    name = "system"
+
+    def probe_cmd(self, host: FleetHost) -> str:
+        roots = " ".join(shlex.quote(r) for r in host.scan_roots) or "/srv/hermes"
+        return SYSTEM_PROBE.replace("{SCAN_ROOTS}", roots)
+
+    def upgrade_cmd(self, host: FleetHost, inst: RemoteInstall) -> str:
+        venv = shlex.quote(inst.venv)
+        installer = (
+            "if [ -x %s/bin/uv ]; then %s/bin/uv pip install --upgrade hermes-agent; "
+            "else %s/bin/python -m pip install --upgrade hermes-agent; fi" % (venv, venv, venv)
+        )
+        owner = inst.owner or "root"
+        if owner == "root":
+            return "sudo -n sh -c %s" % shlex.quote(installer)
+        return "sudo -n -u %s sh -c %s" % (shlex.quote(owner), shlex.quote(installer))
+
+    def restart_cmd(self, host: FleetHost, inst: RemoteInstall) -> Optional[str]:
+        if not inst.service:
+            return None
+        return "sudo -n systemctl restart %s" % shlex.quote(inst.service)
+
+    def backup_cmd(self, host: FleetHost, inst: RemoteInstall) -> Optional[str]:
+        v = '"%s"' % inst.venv
+        inner = "cp -a %s %s.lazyhermes-bak-$(date +%%Y%%m%%d%%H%%M%%S)" % (v, v)
+        return "sudo -n sh -c %s" % shlex.quote(inner)
+
+
+class UserScopeStrategy(UpdateStrategy):
+    name = "user"
+
+    def probe_cmd(self, host: FleetHost) -> str:
+        cron = USER_CRON_CHECK if host.cron_patch_check else ""
+        return USER_PROBE.replace("{CRON_CHECK}", cron)
+
+    def upgrade_cmd(self, host: FleetHost, inst: RemoteInstall) -> str:
+        return "hermes update"
+
+    def restart_cmd(self, host: FleetHost, inst: RemoteInstall) -> Optional[str]:
+        return None
+
+    def backup_cmd(self, host: FleetHost, inst: RemoteInstall) -> Optional[str]:
+        inner = ('cp -a "$HOME/.hermes/hermes-agent" '
+                 '"$HOME/.hermes/hermes-agent.lazyhermes-bak-$(date +%Y%m%d%H%M%S)"')
+        return "sh -c %s" % shlex.quote(inner)
+
+    def extra_warnings(self, host: FleetHost, inst: RemoteInstall) -> List[str]:
+        if not host.cron_patch_check:
+            return []
+        if inst.cron_patch == "present":
+            return ["cron model patch DETECTED (%s in hermes_cli/) — 'hermes update' WILL drop it; "
+                    "lazyhermes will NOT modify code. Use --backup, then re-apply manually." % CRON_PATCH_MARKER]
+        if inst.cron_patch == "absent":
+            return ["cron model patch not found (already dropped or never applied)."]
+        return []
+
+
+def strategy_for(host: FleetHost) -> UpdateStrategy:
+    return {"system": SystemStrategy(), "user": UserScopeStrategy()}[host.strategy]
+
+
+# ---- planner / applier / renderer ------------------------------------------
+
+def select_filter(arg: Optional[str]):
+    if not arg:
+        return (None, None)
+    if ":" in arg:
+        h, _, g = arg.partition(":")
+        return (h or None, g or None)
+    return (arg, None)
+
+
+def probe_host(host: FleetHost, flags: UpdateFlags):
+    strat = strategy_for(host)
+    cmd = strat.probe_cmd(host)
+    # On system hosts, discover with sudo so installs in dirs the login user
+    # can't traverse (e.g. a gateway home owned 0700 by another user) are seen
+    # rather than silently missed. The probe is read-only.
+    if host.sudo:
+        cmd = "sudo -n sh -c " + shlex.quote(cmd)
+    rc, out, err = run_ssh(host.ssh_alias, cmd, flags.timeout)
+    if rc == 255:
+        return False, (err.strip() or "unreachable"), []
+    return True, None, strat.parse_probe(host, out)
+
+
+def build_plan(cfg: FleetConfig, selection, flags: UpdateFlags) -> UpdatePlan:
+    host_filter, gw_filter = selection
+    host_plans = []
+    for host in cfg.hosts:
+        if host_filter and host.name != host_filter:
+            continue
+        hp = HostPlan(host=host)
+        ok, err, installs = probe_host(host, flags)
+        if not ok:
+            hp.reachable = False
+            hp.error = err
+            host_plans.append(hp)
+            continue
+        strat = strategy_for(host)
+        if gw_filter:
+            suffix = "/%s/hermes-agent/.venv" % gw_filter
+            installs = [i for i in installs if i.name == gw_filter or i.venv.endswith(suffix)]
+            if not installs:
+                hp.notes.append("no install matches %r on %s" % (gw_filter, host.name))
+        for inst in installs:
+            entry = PlanEntry(install=inst)
+            entry.warnings = strat.extra_warnings(host, inst)
+            if flags.skip_current and inst.up_to_date:
+                entry.skip_reason = "up-to-date"
+            else:
+                entry.will_upgrade = True
+                entry.will_backup = flags.backup and strat.backup_cmd(host, inst) is not None
+                entry.will_restart = flags.restart and strat.restart_cmd(host, inst) is not None
+            hp.entries.append(entry)
+        host_plans.append(hp)
+    return UpdatePlan(host_plans=host_plans, flags=flags)
+
+
+def render_plan(plan: UpdatePlan) -> str:
+    flags = plan.flags
+    out = []
+    out.append("lazyhermes update — %s" % ("APPLY" if flags.apply else "PREVIEW (no changes; pass --apply to execute)"))
+    out.append("flags: restart=%s backup=%s skip-current=%s" % (onoff(flags.restart), onoff(flags.backup), onoff(flags.skip_current)))
+    total_up = total_skip = total_restart = 0
+    reachable = 0
+    for hp in plan.host_plans:
+        host = hp.host
+        if not hp.reachable:
+            out.append("")
+            out.append("HOST %s  (ssh=%s)  UNREACHABLE: %s" % (host.name, host.ssh_alias, hp.error))
+            continue
+        reachable += 1
+        out.append("")
+        out.append("HOST %s  (ssh=%s, strategy=%s, sudo=%s)  reachable" % (
+            host.name, host.ssh_alias, host.strategy, "yes" if host.sudo else "no"))
+        for note in hp.notes:
+            out.append("  note: %s" % note)
+        if not hp.entries:
+            out.append("  (no Hermes installs discovered)")
+        for entry in hp.entries:
+            inst = entry.install
+            ver = inst.current_version or "?"
+            svc = inst.service or "(none)"
+            owner = inst.owner or "?"
+            if entry.skip_reason:
+                action = "skip (%s)" % entry.skip_reason
+                total_skip += 1
+            else:
+                action = "upgrade"
+                total_up += 1
+                if entry.will_restart:
+                    action += " + restart"
+                    total_restart += 1
+                elif inst.service:
+                    action += " (no restart)"
+                if entry.will_backup:
+                    action += " [backup]"
+            out.append("  %-14s %-46s owner=%-15s svc=%-30s cur=%-8s %s" % (
+                inst.name, inst.venv, owner, svc, ver, action))
+            if entry.will_upgrade and (inst.owner or "root") == "root":
+                out.append("       ! root-owned venv — upgrade runs as root via sudo")
+            for w in entry.warnings:
+                out.append("       ⚠ %s" % w)
+            if flags.verbose and entry.will_upgrade:
+                strat = strategy_for(host)
+                bcmd = strat.backup_cmd(host, inst)
+                if entry.will_backup and bcmd:
+                    out.append("       $ %s" % bcmd)
+                out.append("       $ %s" % strat.upgrade_cmd(host, inst))
+                rcmd = strat.restart_cmd(host, inst)
+                if entry.will_restart and rcmd:
+                    out.append("       $ %s" % rcmd)
+    out.append("")
+    out.append("Summary: %d upgrade, %d skip across %d reachable host(s).  restart=%d%s  backup=%s" % (
+        total_up, total_skip, reachable, total_restart,
+        "" if flags.restart else " (use --restart; upgraded code not live until restarted)",
+        onoff(flags.backup)))
+    if not flags.apply:
+        out.append("To execute:  lazyhermes update --apply            (interactive confirm)")
+        out.append("             lazyhermes update --apply --restart --backup --yes")
+    return "\n".join(out)
+
+
+def _run_step(host: FleetHost, cmd: str, flags: UpdateFlags, label: str) -> int:
+    if flags.verbose:
+        print("    $ ssh %s %s" % (host.ssh_alias, cmd))
+    rc, out, err = run_ssh(host.ssh_alias, cmd, flags.timeout)
+    if rc == 0:
+        print("    OK   %s" % label)
+    else:
+        tail = (err.strip() or out.strip())
+        tail = tail.splitlines()[-1] if tail else "rc=%d" % rc
+        print("    FAIL %s: %s" % (label, tail))
+    return rc
+
+
+def _post_cron_check(host: FleetHost, flags: UpdateFlags) -> None:
+    cmd = ("if grep -rIlE %s \"$HOME/.hermes/hermes-agent/hermes_cli\" 2>/dev/null | grep -q .; "
+           "then echo present; else echo absent; fi" % shlex.quote(CRON_PATCH_MARKER))
+    rc, out, err = run_ssh(host.ssh_alias, cmd, flags.timeout)
+    state = out.strip()
+    if state == "absent":
+        print("  ⚠ %s POST-UPDATE: cron model patch is now ABSENT — cron jobs use the default model until you re-apply it." % host.name)
+    elif state == "present":
+        print("  ✓ %s POST-UPDATE: cron model patch still present." % host.name)
+    else:
+        print("  ? %s POST-UPDATE: cron patch state unknown (%s)." % (host.name, (err.strip() or "rc=%d" % rc)[:80]))
+
+
+def apply_plan(plan: UpdatePlan, flags: UpdateFlags) -> int:
+    rc_final = 0
+    for hp in plan.host_plans:
+        host = hp.host
+        if not hp.reachable:
+            print("  ! %s UNREACHABLE: %s (skipped)" % (host.name, hp.error))
+            rc_final = 1
+            continue
+        strat = strategy_for(host)
+        touched = False
+        for entry in hp.entries:
+            inst = entry.install
+            label = "%s/%s" % (host.name, inst.name)
+            if not entry.will_upgrade:
+                print("  - %s skip (%s)" % (label, entry.skip_reason or "skipped"))
+                continue
+            if entry.will_backup:
+                bcmd = strat.backup_cmd(host, inst)
+                if bcmd and _run_step(host, bcmd, flags, "%s backup" % label) != 0:
+                    rc_final = 1
+            if _run_step(host, strat.upgrade_cmd(host, inst), flags, "%s upgrade" % label) != 0:
+                rc_final = 1
+                print("    -> upgrade failed; skipping restart for %s" % label)
+                continue
+            touched = True
+            rcmd = strat.restart_cmd(host, inst)
+            if entry.will_restart and rcmd:
+                if _run_step(host, rcmd, flags, "%s restart %s" % (label, inst.service)) != 0:
+                    rc_final = 1
+            elif rcmd:
+                print("    note: %s upgraded but NOT restarted (run with --restart); new code not live." % label)
+        if host.cron_patch_check and touched:
+            _post_cron_check(host, flags)
+    return rc_final
+
+
+# ---- update subcommand entrypoint ------------------------------------------
+
+def parse_update(args: List[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="lazyhermes update",
+        description="update Hermes across the fleet over SSH (agentless, preview-first)",
+        epilog="Examples: lazyhermes update | lazyhermes update sable | "
+               "lazyhermes update sable:terminalgravity --apply --restart --backup",
+    )
+    p.add_argument("selection", nargs="?", help="limit to a host or host:gateway")
+    p.add_argument("--apply", action="store_true", help="execute (default is preview only)")
+    p.add_argument("--yes", "-y", action="store_true", help="skip the confirmation prompt")
+    p.add_argument("--restart", action="store_true", help="restart affected gateway services after upgrade")
+    p.add_argument("--backup", action="store_true", help="snapshot each install before upgrade")
+    p.add_argument("--skip-current", action="store_true", help="skip installs already up to date")
+    p.add_argument("--config", help="path to fleet.toml")
+    p.add_argument("--timeout", type=int, default=20, help="ssh connect timeout seconds (default 20)")
+    p.add_argument("--verbose", "-v", action="store_true", help="print the remote commands as they run")
+    p.add_argument("--print-config", action="store_true", help="print a sample fleet.toml and exit")
+    return p.parse_args(args)
+
+
+def cmd_update(ns: argparse.Namespace) -> int:
+    if ns.print_config:
+        print(default_fleet_config_text(), end="")
+        return 0
+    try:
+        cfg = load_fleet_config(ns.config)
+    except FleetConfigError as exc:
+        print("lazyhermes update: %s" % exc, file=sys.stderr)
+        return 2
+    flags = UpdateFlags(
+        apply=ns.apply, yes=ns.yes, restart=ns.restart, backup=ns.backup,
+        skip_current=ns.skip_current, timeout=ns.timeout, verbose=ns.verbose,
+    )
+    selection = select_filter(ns.selection)
+    if selection[0] and cfg.host(selection[0]) is None:
+        print("lazyhermes update: unknown host %r (configured: %s)" % (
+            selection[0], ", ".join(h.name for h in cfg.hosts)), file=sys.stderr)
+        return 2
+    print("fleet config: %s" % fleet_config_path(ns.config))
+    plan = build_plan(cfg, selection, flags)
+    print(render_plan(plan))
+    if not flags.apply:
+        return 0
+    has_work = any(e.will_upgrade for hp in plan.host_plans for e in hp.entries)
+    if not has_work:
+        print("\nnothing to upgrade.")
+        return 0
+    if not flags.yes:
+        if not sys.stdin.isatty():
+            print("\nrefusing to apply without a TTY; re-run with --yes", file=sys.stderr)
+            return 2
+        try:
+            resp = input("\nApply these upgrades? [y/N] ").strip().lower()
+        except EOFError:
+            resp = ""
+        if resp not in ("y", "yes"):
+            print("aborted.")
+            return 0
+    print("\napplying...")
+    return apply_plan(plan, flags)
+
+
 def parse(argv: List[str]) -> argparse.Namespace:
     epilog = "Examples: lazyhermes | lazyhermes terminal-gravity | lazyhermes vega -- doctor"
     p = argparse.ArgumentParser(description="launch Hermes with the right gateway/profile HERMES_HOME", epilog=epilog)
@@ -297,7 +984,10 @@ def parse(argv: List[str]) -> argparse.Namespace:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ns = parse(sys.argv[1:] if argv is None else argv)
+    raw = sys.argv[1:] if argv is None else argv
+    if raw and raw[0] == "update":
+        return cmd_update(parse_update(raw[1:]))
+    ns = parse(raw)
     if ns.install_root:
         print(install_root_text())
         return 0
