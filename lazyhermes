@@ -493,7 +493,10 @@ def run_ssh(alias: str, remote_cmd: str, timeout: int):
     remote user's login shell (some hosts default to fish/zsh, which can't parse
     POSIX ``for``/``do`` probe scripts).
     """
-    deadline = max(timeout * 3, timeout + 30)
+    # Connect timeout is short (ConnectTimeout), but the command itself may be
+    # slow (uv downloading packages, a gateway service taking ~90s to restart),
+    # so give the overall subprocess a generous deadline.
+    deadline = max(timeout * 9, 180)
     wrapped = "sh -c " + shlex.quote(remote_cmd)
     try:
         proc = subprocess.run(
@@ -660,14 +663,22 @@ class SystemStrategy(UpdateStrategy):
 
     def upgrade_cmd(self, host: FleetHost, inst: RemoteInstall) -> str:
         venv = shlex.quote(inst.venv)
+        # Upgrade with uv targeting the venv's interpreter. These venvs are often
+        # created by uv and have no pip, and uv may not live inside the venv, so
+        # resolve uv from: venv/bin -> login PATH -> NixOS system path. Run via a
+        # login shell (-lc) for PATH, with the owner's HOME (-H) and cwd /tmp so
+        # uv doesn't try to read another user's uv.toml; --no-config for safety.
         installer = (
-            "if [ -x %s/bin/uv ]; then %s/bin/uv pip install --upgrade hermes-agent; "
+            "cd /tmp; "
+            'UV=%s/bin/uv; [ -x "$UV" ] || UV="$(command -v uv 2>/dev/null)"; '
+            '[ -x "$UV" ] || UV=/run/current-system/sw/bin/uv; '
+            'if [ -x "$UV" ]; then "$UV" pip install --no-config --python %s/bin/python --upgrade hermes-agent; '
             "else %s/bin/python -m pip install --upgrade hermes-agent; fi" % (venv, venv, venv)
         )
         owner = inst.owner or "root"
         if owner == "root":
-            return "sudo -n sh -c %s" % shlex.quote(installer)
-        return "sudo -n -u %s sh -c %s" % (shlex.quote(owner), shlex.quote(installer))
+            return "sudo -n -H sh -lc %s" % shlex.quote(installer)
+        return "sudo -n -u %s -H sh -lc %s" % (shlex.quote(owner), shlex.quote(installer))
 
     def restart_cmd(self, host: FleetHost, inst: RemoteInstall) -> Optional[str]:
         if not inst.service:
